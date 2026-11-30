@@ -334,6 +334,8 @@ label.f .lb{display:flex;align-items:center}
 .um{position:relative;flex:none}
 .avatar{width:var(--ctl);height:var(--ctl);min-height:0;padding:0;border-radius:50%;font-weight:700;font-size:14px;text-transform:uppercase}
 .um-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:30;background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r);padding:6px;width:260px;box-shadow:0 12px 32px rgba(0,0,0,.18);display:flex;flex-direction:column}
+.um-h b{display:block;color:var(--ink);font-size:14px}
+.um-h br{display:none}
 .um-h{padding:8px 10px 10px;border-bottom:1px solid var(--line);margin-bottom:4px;font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .um-pop button{all:unset;cursor:pointer;padding:9px 10px;border-radius:7px;font-size:14px}
 .um-pop button:hover,.um-pop button:focus-visible{background:var(--sunken)}
@@ -920,7 +922,23 @@ function vExpenses(){
 }
 
 /* ---------- чат ---------- */
-const whoName=em=>em===me?"ви":String(em||"?").split("@")[0];
+// нікнейми акаунтів; ключ — SHA-256 від email, щоб адрес не було у відкритому коді сторінки
+const NICK_BY_HASH={
+  "6e38dc36f29a5fd69c7caed90bd4bc73620aaaedeb2dff377fe5f9dfe020a14a":"Денис",
+  "76c8273f644ed7f479dab6d91de820de7a12c6bce77291001e96218e96f37608":"Руся",
+  ...(window.DEV_NICKS||{}),
+};
+const nickCache={};
+async function sha256(t){const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(t));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("")}
+function nick(em){
+  em=String(em||"").toLowerCase();if(!em)return "?";
+  if(!(em in nickCache)){
+    nickCache[em]=null;
+    sha256(em).then(h=>{if(NICK_BY_HASH[h]){nickCache[em]=NICK_BY_HASH[h];paintUser();render()}}).catch(()=>{});
+  }
+  return nickCache[em]||em.split("@")[0];
+}
+const whoName=em=>nick(em);
 const localDay=t=>`${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,"0")}-${String(t.getDate()).padStart(2,"0")}`;
 function dayLabel(d){
   const t=new Date();if(d===localDay(t))return "Сьогодні";
@@ -1622,13 +1640,17 @@ function showLogin(note){
   if(note)document.getElementById("loginNote").textContent=note;
   if(!touch)document.getElementById("loginEmail").focus();
 }
+function paintUser(){
+  if(!me)return;
+  const h=document.getElementById("userEmail");h.textContent="";
+  const b=document.createElement("b");b.textContent=nick(me);h.append(b,document.createElement("br"),me);
+  userBtn.textContent=nick(me)[0].toUpperCase();
+}
 function showApp(user){
   loginEl.hidden=true;headerEl.hidden=false;main.hidden=false;loginMsg("");
   document.getElementById("loginPass").value="";
-  document.getElementById("userEmail").textContent=user.email||"";
   me=(user.email||"").toLowerCase();
-  userBtn.textContent=(user.email||"?")[0];
-  render();
+  paintUser();render();
 }
 document.getElementById("loginForm").onsubmit=async e=>{
   e.preventDefault();if(!auth)return;
