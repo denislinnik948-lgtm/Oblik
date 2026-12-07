@@ -441,6 +441,7 @@ label.f .lb{display:flex;align-items:center}
       <button role="tab" data-tab="summary" aria-selected="true" data-tip="Прибуток, витрати й залишки за обраний період">Зведення</button>
       <button role="tab" data-tab="orders" data-tip="Замовлення покупців: товари й набори">Продажі</button>
       <button role="tab" data-tab="purchases" data-tip="Партії від постачальників, з доставкою">Закупівлі</button>
+      <button role="tab" data-tab="writeoffs" data-tip="Брак, пошкоджений або втрачений товар: зменшує залишок, ціна закупівлі не змінюється">Списання</button>
       <button role="tab" data-tab="products" data-tip="Довідник товарів, залишки й собівартість">Товари</button>
       <button role="tab" data-tab="kits" data-tip="Набори з кількох товарів">Набори</button>
       <button role="tab" data-tab="expenses" data-tip="Реклама, сервіси, оренда та інші витрати магазину">Витрати</button>
@@ -454,8 +455,8 @@ label.f .lb{display:flex;align-items:center}
 
 <script>
 "use strict";
-const COLS=["products","kits","purchases","orders","expenses","notes"];
-const S={products:[],kits:[],purchases:[],orders:[],expenses:[],notes:[]};
+const COLS=["products","kits","purchases","orders","expenses","notes","writeoffs"];
+const S={products:[],kits:[],purchases:[],orders:[],expenses:[],notes:[],writeoffs:[]};
 let db=null, auth=null, me="", canWrite=true, tab="summary", period="all", C=null, firstLoad=new Set();
 const ui={q:{},lowOnly:false,colMenu:null,tbl:{},demoSure:false,draft:"",nfilter:"all",noteHot:false};
 // статус замовлення: ключ, назва, колір
@@ -494,6 +495,7 @@ document.addEventListener("keydown",e=>{
 },true);
 addEventListener("resize",()=>closeOstMenu());
 document.addEventListener("scroll",e=>{if(ostPop&&!ostPop.contains(e.target))closeOstMenu()},true);
+const WR_REASONS=["Брак","Пошкоджено","Втрачено","Закінчився термін","Інше"];
 const EXP_CATS=["Реклама","Сервіси та підписки","Пакування для складу","Банк та еквайринг","Оренда","Зарплата","Податки","Інше"];
 const main=document.getElementById("main");
 const touch=matchMedia("(pointer:coarse)").matches;
@@ -532,7 +534,7 @@ const u=(text,t)=>`<span class="u" tabindex="0"${tipA(t)}>${text}</span>`;
 /* ---------- розрахунки ---------- */
 function compute(){
   const P={},K={};
-  for(const p of S.products)P[p.id]={...p,buys:[],bought:0,buyCost:0,sold:0,returned:0,revenue:0,profit:0,soldDirect:0};
+  for(const p of S.products)P[p.id]={...p,buys:[],bought:0,buyCost:0,sold:0,returned:0,writtenOff:0,revenue:0,profit:0,soldDirect:0};
   for(const k of S.kits)K[k.id]={...k,sold:0,revenue:0,profit:0};
   const warnings=[];
   // закупівлі: доставка партії ділиться пропорційно вартості товару
@@ -557,6 +559,11 @@ function compute(){
     for(const x of p.buys){if(x.date>date)break;q+=x.qty;c+=x.cost}
     return q?c/q:p.avg;
   };
+  // списання: менше товару на складі, середня ціна закупівлі не змінюється; вартість — за собівартістю на дату
+  for(const w of S.writeoffs){
+    const q=num(w.qty);w._unit=avgAt(w.productId,w.date||"");w._cost=q*w._unit;
+    if(P[w.productId])P[w.productId].writtenOff+=q;
+  }
   for(const o of S.orders){
     o._rev=0;o._refund=0;o._cogs=0;o._ret=0;
     const ls=(o.lines||[]).map(l=>{
@@ -584,7 +591,7 @@ function compute(){
     }
   }
   for(const p of Object.values(P)){
-    p.stock=p.bought-p.sold+p.returned;
+    p.stock=p.bought-p.sold+p.returned-p.writtenOff;
     p.value=Math.max(p.stock,0)*p.avg;
     p.status=p.stock<=0?"out":p.stock<=num(p.minStock)?"low":"ok";
     if(p.stock<0)warnings.push(`${p.sku}: залишок від'ємний (${qty(p.stock)} шт.). Ймовірно, не внесена закупівля.`);
@@ -599,11 +606,12 @@ function compute(){
 }
 const inPeriod=d=>period==="all"||(d||"").startsWith(period);
 function periodTotals(pred){
-  const t={orders:0,rev:0,refund:0,cogs:0,commission:0,ship:0,expenses:0,purchases:0};
+  const t={orders:0,rev:0,refund:0,cogs:0,commission:0,ship:0,expenses:0,purchases:0,writeoff:0};
   for(const o of S.orders)if(pred(o.date)){t.orders++;t.rev+=o._rev;t.refund+=o._refund;t.cogs+=o._cogs;t.commission+=num(o.commission);t.ship+=num(o.shipCost)}
   for(const e of S.expenses)if(pred(e.date))t.expenses+=num(e.amount);
   for(const b of S.purchases)if(pred(b.date))t.purchases+=b._total;
-  t.net=t.rev-t.refund;t.gross=t.net-t.cogs-t.commission-t.ship;t.result=t.gross-t.expenses;
+  for(const w of S.writeoffs)if(pred(w.date))t.writeoff+=w._cost||0;
+  t.net=t.rev-t.refund;t.gross=t.net-t.cogs-t.commission-t.ship;t.result=t.gross-t.expenses-t.writeoff;
   t.cash=t.net-t.commission-t.ship-t.expenses-t.purchases;
   return t;
 }
@@ -617,7 +625,7 @@ function prevPeriod(p){
 /* ---------- рендер ---------- */
 const name=pid=>{const p=S.products.find(x=>x.id===pid);return p?p.sku:"(видалений товар)"};
 const kitName=kid=>{const k=S.kits.find(x=>x.id===kid);return k?k.sku:"(видалений набір)"};
-const VIEWS={summary:vSummary,orders:vOrders,purchases:vPurchases,products:vProducts,kits:vKits,expenses:vExpenses,notes:vNotes};
+const VIEWS={summary:vSummary,orders:vOrders,purchases:vPurchases,products:vProducts,kits:vKits,expenses:vExpenses,notes:vNotes,writeoffs:vWriteoffs};
 function render(){
   C=compute();
   // зберегти фокус і прокрутку, щоб оновлення даних нічого не «стрибало»
@@ -646,7 +654,7 @@ function demoBanner(){
 }
 function periodSelect(plain){
   const ms=new Set();
-  for(const c of ["orders","purchases","expenses"])for(const d of S[c])if(d.date)ms.add(d.date.slice(0,7));
+  for(const c of ["orders","purchases","expenses","writeoffs"])for(const d of S[c])if(d.date)ms.add(d.date.slice(0,7));
   if(period!=="all")ms.add(period.length===7?period:period+"-01");
   const months=[...ms].sort().reverse(),years=[...new Set(months.map(m=>m.slice(0,4)))];
   const sel=`<select id="period" aria-label="Період" data-tip="Період для показників і списку. Товари на складі показуються на сьогодні">
@@ -656,7 +664,7 @@ function periodSelect(plain){
   </select>`;
   return plain?sel:ifx("period",period!=="all",sel,period.length===4?period+" рік":period==="all"?"":monthName(period));
 }
-const ADD_TIPS={order:"Внести новий продаж: товари або набори, ціни, комісію",purchase:"Внести нову партію від постачальника: товари або пакування, з доставкою",product:"Додати товар для продажу або матеріал (пакування)",kit:"Створити набір з кількох товарів",expense:"Внести витрату: рекламу, сервіси, оренду"};
+const ADD_TIPS={order:"Внести новий продаж: товари або набори, ціни, комісію",purchase:"Внести нову партію від постачальника: товари або пакування, з доставкою",product:"Додати товар для продажу або матеріал (пакування)",kit:"Створити набір з кількох товарів",expense:"Внести витрату: рекламу, сервіси, оренду",writeoff:"Списати бракований, пошкоджений або втрачений товар"};
 const addBtn=(label,kind)=>canWrite?`<button class="btn primary" data-new="${kind}"${tipA(ADD_TIPS[kind])}>+ ${label}</button>`:"";
 const searchBox=(k,ph)=>{
   const v=ui.q[k]||"",open=!!v||ui.sopen===k;
@@ -700,8 +708,8 @@ function vSummary(){
   return `
   <div class="tb"><div class="tb-1"><h2>Зведення</h2><div style="flex:none;width:min(200px,45vw)">${periodSelect(true)}</div></div></div>
   <section class="hero ${t.result>0?"is-good":t.result<0?"is-bad":""}" aria-label="Чистий результат">
-    <div><span class="lbl">Чистий результат · ${esc(periodName(period))}${ti("Скільки заробив магазин за період: прибуток від продажів мінус інші витрати (реклама, сервіси, оренда). Закупівля товару сюди не входить, лише собівартість проданого.")}</span><b class="big">${money(t.result)}</b>
-      <span class="formula">прибуток від продажів ${money(t.gross)} − інші витрати ${money(t.expenses)}</span></div>
+    <div><span class="lbl">Чистий результат · ${esc(periodName(period))}${ti("Скільки заробив магазин за період: прибуток від продажів мінус інші витрати (реклама, сервіси, оренда) і списаний товар. Закупівля товару сюди не входить, лише собівартість проданого.")}</span><b class="big">${money(t.result)}</b>
+      <span class="formula">прибуток від продажів ${money(t.gross)} − інші витрати ${money(t.expenses)}${t.writeoff?` − списання ${money(t.writeoff)}`:""}</span></div>
     <div class="side">${delta}${!delta&&t.net?`<span>маржа продажів ${pct(margin)}</span>`:""}</div>
   </section>
   <div class="kpis">
@@ -721,6 +729,7 @@ function vSummary(){
           <tr><td class="ind">− ${u("доставка й пакування магазину","Доставка до покупця й пакування, які оплатив магазин")}</td><td class="num">${money(-t.ship)}</td></tr>
           <tr class="sum"><td>Прибуток від продажів</td><td class="num ${tone(t.gross)}">${money(t.gross)}</td></tr>
           <tr><td class="ind">− ${u("інші витрати","Витрати з вкладки «Витрати»")}</td><td class="num">${money(-t.expenses)}</td></tr>
+          ${t.writeoff?`<tr><td class="ind">− ${u("списаний товар","Брак, пошкоджений або втрачений товар за собівартістю. Вноситься на вкладці «Списання»")}</td><td class="num">${money(-t.writeoff)}</td></tr>`:""}
           <tr class="tot"><td>Чистий результат</td><td class="num ${tone(t.result)}">${money(t.result)}</td></tr>
         </table>
         <p class="note">${u("Рух грошей","Скільки грошей реально прийшло й пішло за період, включно із закупівлями товару")} за період: надійшло ${money(t.net-t.commission-t.ship)}, закупівлі ${money(t.purchases)}, інші витрати ${money(t.expenses)}. Різниця <b class="${tone(t.cash)}">${money(t.cash)}</b>. Вона не дорівнює прибутку, бо закуплений товар стає витратою лише тоді, коли продається.</p>
@@ -778,8 +787,9 @@ function hiddenOf(id){const st=tblState(id);return new Set(st.hidden??TBL[id].co
 const COL_TIPS={
   orders:{status:"Замовлено → Зібрано → Відправлено → Отримано, або Повернено. Змінюється у формі продажу",date:"Дата продажу. Від неї залежить собівартість: береться середня ціна закупівель до цієї дати",number:"Номер замовлення. В одному замовленні може бути кілька позицій",channel:"Де продали: Instagram, Rozetka, сайт тощо",items:"Товари й набори в замовленні та їх кількість",units:"Скільки позицій продано (набір рахується як 1)",net:"Сума продажу після знижок мінус гроші, повернені покупцю",refund:"Гроші, повернені покупцю",cogs:"Скільки коштував проданий товар за закупівельними цінами з доставкою. Повернені одиниці не враховуються",commission:"Комісія майданчика або еквайрингу за замовлення",ship:"Доставка й пакування, які оплатив магазин",profit:"Виручка мінус собівартість, комісія й доставка магазину",margin:"Яка частка виручки лишається прибутком",note:"Покупець або примітка"},
   purchases:{date:"Дата закупівлі",batch:"Номер партії або замовлення в постачальника",supplier:"У кого закупили",items:"Товари в партії, кількість і ціна за штуку",qty:"Скільки штук у партії",goods:"Кількість × ціна, без доставки",extra:"Додаткові витрати на окремі товари: маркування, упаковка тощо",shipping:"Доставка всієї партії. Ділиться між товарами пропорційно їхній вартості",total:"Повна вартість партії з доставкою й дод. витратами",note:"Примітка до партії"},
-  products:{sku:"Унікальний код товару",name:"Назва товару",category:"Категорія товару",supplier:"Постачальник або бренд",bought:"Скільки штук закуплено за весь час",sold:"Скільки штук продано за весь час, разом з тими, що пішли в набори",returned:"Скільки штук повернули покупці на склад",stock:"Закуплено − продано + повернено",min:"Коли залишок опуститься до цього числа, товар отримає статус «Докупити»",avg:"Середня ціна закупівлі за штуку з доставкою, за всі партії",value:"Залишок × середня собівартість: скільки грошей лежить у цьому товарі",price:"Звичайна ціна продажу з картки товару",markup:"На скільки ціна продажу вища за собівартість",revenue:"Виручка від продажу цього товару окремо, без наборів",profit:"Прибуток від продажу цього товару окремо, без наборів",status:"В наявності, Докупити (залишок не більший за мінімальний) або Немає"},
+  products:{sku:"Унікальний код товару",name:"Назва товару",category:"Категорія товару",supplier:"Постачальник або бренд",bought:"Скільки штук закуплено за весь час",sold:"Скільки штук продано за весь час, разом з тими, що пішли в набори",returned:"Скільки штук повернули покупці на склад",written:"Скільки штук списано як брак, пошкоджені чи втрачені. Вносяться на вкладці «Списання»",stock:"Закуплено − продано + повернено − списано",min:"Коли залишок опуститься до цього числа, товар отримає статус «Докупити»",avg:"Середня ціна закупівлі за штуку з доставкою, за всі партії",value:"Залишок × середня собівартість: скільки грошей лежить у цьому товарі",price:"Звичайна ціна продажу з картки товару",markup:"На скільки ціна продажу вища за собівартість",revenue:"Виручка від продажу цього товару окремо, без наборів",profit:"Прибуток від продажу цього товару окремо, без наборів",status:"В наявності, Докупити (залишок не більший за мінімальний) або Немає"},
   kits:{sku:"Унікальний код набору",name:"Назва набору",comp:"Товари, з яких складається набір, і їх кількість",cost:"Собівартість компонентів за поточними середніми цінами",price:"Ціна продажу набору",margin:"Яка частка ціни лишається після собівартості компонентів",build:"Скільки наборів можна зібрати з поточних залишків",sold:"Скільки наборів продано",revenue:"Виручка від продажу наборів",profit:"Прибуток від наборів після собівартості, комісій і доставки"},
+  writeoffs:{date:"Дата списання",product:"Що списали",reason:"Чому списали",qty:"Скільки штук списано",unit:"Середня ціна закупівлі з доставкою на дату списання. Не змінюється від списання",cost:"Кількість × собівартість. Віднімається від чистого результату",note:"Коментар"},
   expenses:{date:"Дата витрати",category:"Категорія витрати",note:"Коментар",amount:"Сума витрати"},
 };
 const cellFmt={money:v=>money(v),qty:v=>qty(v),pct:v=>pct(v),date:v=>fmtDate(v),text:v=>esc(v)};
@@ -872,6 +882,7 @@ function vProducts(){
     {key:"supplier",label:"Постачальник",off:true,v:p=>p.supplier||""},
     {key:"bought",label:"Закуплено",f:"qty",total:true,v:p=>p.bought},
     {key:"sold",label:"Продано",f:"qty",total:true,v:p=>p.sold,h:p=>qty(p.sold)+(p.sold!==p.soldDirect?`<span class="sub">з них ${qty(p.sold-p.soldDirect)} у наборах</span>`:"")},
+    {key:"written",label:"Списано",f:"qty",total:true,v:p=>p.writtenOff},
     {key:"returned",label:"Повернено",f:"qty",total:true,off:true,v:p=>p.returned},
     {key:"stock",label:"Залишок",f:"qty",total:true,v:p=>p.stock,h:p=>`<b class="${p.status==="ok"?"":st[p.status][0]}">${qty(p.stock)}</b>`},
     {key:"min",label:"Мін. залишок",f:"qty",off:true,v:p=>num(p.minStock)},
@@ -919,6 +930,22 @@ function vExpenses(){
   const cats=rows.length>1?`<div class="cats" aria-label="Витрати за категоріями">${Object.entries(byCat).sort((a,b)=>b[1]-a[1]).map(([c,v])=>`<span class="cat"${tipA(`${c}: ${pct(v/total*100)} від усіх витрат за період`)}>${esc(c)} <b>${money(v)}</b><span class="mut">${pct(v/total*100)}</span></span>`).join("")}</div>`:"";
   return listView({title:"Витрати",id:"expenses",kind:"expense",cols,rows,search:"Категорія, коментар",add:addBtn("Витрата","expense"),above:cats,sort:{key:"date",dir:"desc"},
     empty:["Витрат ще немає","Сюди — реклама, сервіси, оренда, банківські комісії. Доставку від постачальника вносьте в закупівлю, а не сюди."]});
+}
+
+function vWriteoffs(){
+  const pn=pid=>S.products.find(x=>x.id===pid);
+  const rows=S.writeoffs.filter(w=>inPeriod(w.date)&&match("writeoffs",[name(w.productId),pn(w.productId)?.name,w.reason,w.note].join(" ")));
+  const cols=[
+    {key:"date",label:"Дата",f:"date",v:w=>w.date||""},
+    {key:"product",label:"Товар",cls:"namec",v:w=>name(w.productId),h:w=>`<span class="sku">${esc(name(w.productId))}</span>${demoChip(w)}<span class="sub">${esc(pn(w.productId)?.name||"")}</span>`},
+    {key:"reason",label:"Причина",v:w=>w.reason||"",h:w=>w.reason?`<span class="chip">${esc(w.reason)}</span>`:""},
+    {key:"qty",label:"Кількість",f:"qty",total:true,v:w=>num(w.qty)},
+    {key:"unit",label:"Собівартість 1 шт.",f:"money",off:true,v:w=>w._unit||0},
+    {key:"cost",label:"Сума списання",f:"money",total:true,v:w=>w._cost||0},
+    {key:"note",label:"Коментар",cls:"wrapc",v:w=>w.note||"",h:w=>`<span class="mut">${esc(w.note)}</span>`},
+  ];
+  return listView({title:"Списання",id:"writeoffs",kind:"writeoff",cols,rows,search:"SKU, назва, причина",add:addBtn("Списати","writeoff"),sort:{key:"date",dir:"desc"},
+    empty:["Списань ще немає","Сюди — брак, пошкоджений чи втрачений товар. Він зникне із залишку, а ціна закупівлі решти товару не зміниться."]});
 }
 
 /* ---------- чат ---------- */
@@ -1064,7 +1091,7 @@ function nextNumber(col,field,prefix){
   return prefix+String(max+1).padStart(3,"0");
 }
 function openForm(kind,id){
-  const col={product:"products",kit:"kits",purchase:"purchases",order:"orders",expense:"expenses"}[kind];
+  const col={product:"products",kit:"kits",purchase:"purchases",order:"orders",expense:"expenses",writeoff:"writeoffs"}[kind];
   const ex=id?S[col].find(d=>d.id===id):null;
   if(id&&!ex)return;
   let data=ex?JSON.parse(JSON.stringify(ex)):{
@@ -1072,7 +1099,8 @@ function openForm(kind,id){
     kit:{sku:"",name:"",price:"",components:[blankLine.kit()]},
     purchase:{date:today(),batch:nextNumber("purchases","batch","ZAK-"),supplier:"",shipping:"",note:"",lines:[blankLine.purchase()]},
     order:{date:today(),number:nextNumber("orders","number","ORD-"),status:"ordered",channel:"",note:"",commission:"",shipCost:"",lines:[blankLine.order()]},
-    expense:{date:today(),category:"",amount:"",note:""}
+    expense:{date:today(),category:"",amount:"",note:""},
+    writeoff:{date:today(),productId:"",qty:"1",reason:"Брак",note:""}
   }[kind];
   for(const k of Object.keys(data))if(k.startsWith("_"))delete data[k];
   if(kind==="order")for(const l of data.lines)l._ret=num(l.returned)>0||num(l.refund)>0;
@@ -1095,7 +1123,7 @@ async function requestClose(){
 }
 addEventListener("beforeunload",e=>{if(isDirty()){e.preventDefault();e.returnValue=""}});
 function closeSheet(){F=null;hideTip();document.getElementById("sheetRoot").innerHTML="";document.body.style.removeProperty("overflow")}
-const titles={product:["Новий запис у довіднику","Товар або матеріал"],kit:["Новий набір","Набір"],purchase:["Нова закупівля","Закупівля"],order:["Новий продаж","Продаж"],expense:["Нова витрата","Витрата"]};
+const titles={product:["Новий запис у довіднику","Товар або матеріал"],kit:["Новий набір","Набір"],purchase:["Нова закупівля","Закупівля"],order:["Новий продаж","Продаж"],expense:["Нова витрата","Витрата"],writeoff:["Списати товар","Списання"]};
 function fld(key,label,o={}){
   const v=F.data[key]??"";
   const attrs=o.num?'type="text" inputmode="decimal" autocomplete="off"':`type="${o.type||"text"}"`;
@@ -1234,8 +1262,19 @@ function lineInfo(i){
   }
   return "";
 }
+// скільки можна списати: залишок без цього ж списання, якщо його редагують
+function wrAvail(d){
+  const p=C.P[d.productId];if(!p)return 0;
+  const was=F.id?S.writeoffs.find(x=>x.id===F.id):null;
+  return p.stock+(was&&was.productId===d.productId?num(was.qty):0);
+}
 function calcHtml(){
   const d=F.data;
+  if(F.kind==="writeoff"){
+    if(!d.productId)return `<div><span>Оберіть товар, щоб побачити залишок і суму списання</span></div>`;
+    const av=wrAvail(d),unit=C.avgAt(d.productId,d.date||today()),q=num(d.qty);
+    return `<div><span>На складі</span><b class="${q>av?"bad":""}">${qty(av)} шт.</b></div><div><span>Собівартість 1 шт.</span><b>${money(unit)}</b></div><div><span>Сума списання</span><b>${money(q*unit)}</b></div>`;
+  }
   if(F.kind==="purchase"){
     const goods=d.lines.reduce((s,l)=>s+num(l.qty)*num(l.price),0),tq=d.lines.reduce((s,l)=>s+num(l.qty),0),extra=d.lines.reduce((s,l)=>s+num(l.extra),0);
     return `<div><span>Товари</span><b>${money(goods)}</b></div><div><span>Доставка й дод.</span><b>${money(num(d.shipping)+extra)}</b></div><div><span>Разом</span><b>${money(goods+extra+num(d.shipping))}</b></div><div><span>Кількість</span><b>${qty(tq)} шт.</b></div>`;
@@ -1276,6 +1315,12 @@ function sheetBody(){
     ${fld("category","Категорія *",{list:"dl_ecat",wide:true,tip:"Оберіть зі списку або впишіть свою. За категоріями видно, на що йдуть гроші"})}${fld("note","Коментар",{wide:true,ph:"Наприклад: таргет Instagram"})}</div>
     ${dlist("dl_ecat",EXP_CATS.concat(S.expenses.map(e=>e.category)))}
     <p class="hint">Пакування для боксів краще вносити як закупівлю матеріалу: тоді видно залишок, а вартість потрапляє в собівартість бокса. Сюди — те, що не рахуєте поштучно. Доставку від постачальника вносьте в закупівлю, доставку до покупця — у продаж.</p>`;
+  if(k==="writeoff")return `<div class="fg"><label class="f wide"><span class="lb">Товар або матеріал *</span><select id="f_productId" data-k="productId"><option value="">Оберіть товар або матеріал</option>${productGroups(d.productId)}</select></label>
+    ${fld("qty","Кількість, шт. *",{num:true})}${fld("date","Дата *",{type:"date"})}
+    ${fld("reason","Причина",{list:"dl_wr",tip:"Оберіть зі списку або впишіть свою"})}${fld("note","Коментар",{ph:"Наприклад: тріщина на кришці"})}</div>
+    ${dlist("dl_wr",WR_REASONS.concat(S.writeoffs.map(w=>w.reason)))}
+    <div class="calc" id="calc">${calcHtml()}</div>
+    <p class="hint">Списаний товар зникає із залишку. Середня ціна закупівлі решти товару не змінюється, а вартість списаного за собівартістю віднімається від чистого результату.</p>`;
   if(k==="kit")return `<div class="fg three">${fld("sku","SKU набору *")}${fld("name","Назва *")}${fld("price","Ціна, ₴",{num:true,tip:"Ціна продажу набору. Підставляється в продаж автоматично"})}</div>
     <div class="sec"><div class="sec-h"><h3>Склад набору${ti("Товари й пакування, з яких складається набір. Додайте сюди коробку та інше пакування, щоб їх вартість ішла в собівартість набору")}</h3></div><div class="lines">${d.components.map((c,i)=>`<div class="line">
       ${c._new?newProductBox(i):`<div class="line-h">${cbField(i)}${removeBtn(i)}</div>`}
@@ -1404,7 +1449,7 @@ sheetRoot.addEventListener("keydown",e=>{
   else if(e.key==="Tab")cbClose();
 });
 function usedProduct(pid){
-  return S.purchases.some(b=>(b.lines||[]).some(l=>l.productId===pid))||S.orders.some(o=>(o.lines||[]).some(l=>l.refId===pid||(l.components||[]).some(c=>c.productId===pid)))||S.kits.some(k=>(k.components||[]).some(c=>c.productId===pid));
+  return S.writeoffs.some(w=>w.productId===pid)||S.purchases.some(b=>(b.lines||[]).some(l=>l.productId===pid))||S.orders.some(o=>(o.lines||[]).some(l=>l.refId===pid||(l.components||[]).some(c=>c.productId===pid)))||S.kits.some(k=>(k.components||[]).some(c=>c.productId===pid));
 }
 async function save(){
   if(!db){F.err="Сховище недоступне, дані не збережуться.";return drawSheet()}
@@ -1438,6 +1483,11 @@ async function save(){
     else if(d.lines.some(l=>l.returned>l.qty))err="Повернуто не може бути більше, ніж продано.";
   }
   if(k==="expense"&&(!d.date||!d.amount||!d.category))err="Вкажіть дату, категорію і суму.";
+  if(!err&&k==="writeoff"){
+    d.qty=num(d.qty);d.reason=(d.reason||"").trim();d.note=(d.note||"").trim();
+    if(!d.productId)err="Оберіть, що списати.";else if(!d.date)err="Вкажіть дату.";else if(d.qty<=0)err="Кількість має бути більшою за нуль.";
+    else if(d.qty>wrAvail(d))err=`На складі лише ${qty(wrAvail(d))} шт. Більше списати не можна.`;
+  }
   if(err){F.err=err;return drawSheet()}
   for(const x of Object.keys(d))if(x.startsWith("_")||x==="id")delete d[x];
   if(F.id&&S[F.col].find(x=>x.id===F.id)?.demo)d.demo=true;
@@ -1457,11 +1507,12 @@ function exportXlsx(){
   const r2=v=>Math.round((+v||0)*100)/100,wb=XLSX.utils.book_new();
   const add=(nm,rows)=>XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows.length?rows:[{}]),nm);
   const t=periodTotals(()=>true);
-  add("Зведення",[["Виручка",t.net],["Собівартість проданого",t.cogs],["Комісії",t.commission],["Доставка за рахунок магазину",t.ship],["Прибуток від продажів",t.gross],["Інші витрати",t.expenses],["Чистий результат",t.result]].map(([a,b])=>({"Показник":a,"Сума, грн":r2(b)})));
+  add("Зведення",[["Виручка",t.net],["Собівартість проданого",t.cogs],["Комісії",t.commission],["Доставка за рахунок магазину",t.ship],["Прибуток від продажів",t.gross],["Інші витрати",t.expenses],["Списаний товар",t.writeoff],["Чистий результат",t.result]].map(([a,b])=>({"Показник":a,"Сума, грн":r2(b)})));
   add("Товари",Object.values(C.P).map(p=>({"SKU":p.sku,"Назва":p.name,"Тип":isMat(p)?"матеріал":"товар","Категорія":p.category,"Постачальник":p.supplier,"Ціна продажу":r2(p.price),"Мін. залишок":p.minStock,"Закуплено":p.bought,"Продано":p.sold,"Повернено":p.returned,"Залишок":p.stock,"Сер. собівартість":r2(p.avg),"Вартість залишку":r2(p.value),"Прибуток":r2(p.profit)})));
   add("Закупівлі",S.purchases.flatMap(b=>(b.lines||[]).map(l=>({"Дата":b.date,"Партія":b.batch,"Постачальник":b.supplier,"SKU":name(l.productId),"Кількість":l.qty,"Ціна":l.price,"Дод. витрати":l.extra,"Доставка партії":b.shipping,"Примітка":b.note}))));
   add("Продажі",S.orders.flatMap(o=>(o.lines||[]).map((l,i)=>({"Дата":o.date,"Замовлення":o.number,"Статус":i?"":OST.find(x=>x[0]===ostOf(o))[1],"Канал":o.channel,"Тип":l.kind==="kit"?"набір":"товар","SKU":l.kind==="kit"?kitName(l.refId):name(l.refId),"Кількість":l.qty,"Ціна":l.price,"Знижка":l.discount,"Повернуто, шт":l.returned,"Повернуто, грн":l.refund,"Комісія (замовл.)":i?"":o.commission,"Доставка (замовл.)":i?"":o.shipCost,"Прибуток (замовл.)":i?"":r2(o._profit),"Примітка":o.note}))));
   add("Набори",S.kits.flatMap(k=>(k.components||[]).map(c=>({"SKU набору":k.sku,"Назва":k.name,"Ціна":k.price,"Компонент":name(c.productId),"Кількість":c.qty}))));
+  add("Списання",S.writeoffs.map(w=>({"Дата":w.date,"SKU":name(w.productId),"Причина":w.reason,"Кількість":w.qty,"Собівартість 1 шт":r2(w._unit),"Сума":r2(w._cost),"Коментар":w.note})));
   add("Витрати",S.expenses.map(e=>({"Дата":e.date,"Категорія":e.category,"Сума":e.amount,"Коментар":e.note})));
   const buf=XLSX.write(wb,{bookType:"xlsx",type:"array"});
   saveFile(`oblik-${today()}.xlsx`,buf,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -1585,6 +1636,7 @@ const DEMO=(()=>{
       {id:"demo-e2",date:"2026-10-01",category:"Сервіси та підписки",amount:450,note:"Хорошоп"},
       {id:"demo-e3",date:"2026-11-01",category:"Сервіси та підписки",amount:450,note:"Хорошоп"},
       {id:"demo-e4",date:"2026-11-10",category:"Реклама",amount:900,note:""}],
+    writeoffs:[{id:"demo-w1",date:"2026-09-06",productId:"demo-p1",qty:1,reason:"Брак",note:"Тріщина на склянці"}],
   };
 })();
 
