@@ -560,9 +560,12 @@ function compute(){
     return q?c/q:p.avg;
   };
   // списання: менше товару на складі, середня ціна закупівлі не змінюється; вартість — за собівартістю на дату
+  // набір списується своїми компонентами; склад береться з моменту списання
+  const wrComps=w=>w.kitId?(w.components||K[w.kitId]?.components||[]):[{productId:w.productId,qty:1}];
   for(const w of S.writeoffs){
-    const q=num(w.qty);w._unit=avgAt(w.productId,w.date||"");w._cost=q*w._unit;
-    if(P[w.productId])P[w.productId].writtenOff+=q;
+    const q=num(w.qty),comps=wrComps(w);
+    w._unit=comps.reduce((s,c)=>s+num(c.qty)*avgAt(c.productId,w.date||""),0);w._cost=q*w._unit;
+    for(const c of comps)if(P[c.productId])P[c.productId].writtenOff+=num(c.qty)*q;
   }
   for(const o of S.orders){
     o._rev=0;o._refund=0;o._cogs=0;o._ret=0;
@@ -934,10 +937,11 @@ function vExpenses(){
 
 function vWriteoffs(){
   const pn=pid=>S.products.find(x=>x.id===pid);
-  const rows=S.writeoffs.filter(w=>inPeriod(w.date)&&match("writeoffs",[name(w.productId),pn(w.productId)?.name,w.reason,w.note].join(" ")));
+  const wsku=w=>w.kitId?kitName(w.kitId):name(w.productId),wname=w=>w.kitId?(S.kits.find(k=>k.id===w.kitId)?.name||""):(pn(w.productId)?.name||"");
+  const rows=S.writeoffs.filter(w=>inPeriod(w.date)&&match("writeoffs",[wsku(w),wname(w),w.reason,w.note].join(" ")));
   const cols=[
     {key:"date",label:"Дата",f:"date",v:w=>w.date||""},
-    {key:"product",label:"Товар",cls:"namec",v:w=>name(w.productId),h:w=>`<span class="sku">${esc(name(w.productId))}</span>${demoChip(w)}<span class="sub">${esc(pn(w.productId)?.name||"")}</span>`},
+    {key:"product",label:"Товар або набір",cls:"namec",v:w=>wsku(w),h:w=>`<span class="sku">${esc(wsku(w))}</span>${w.kitId?' <span class="chip"'+tipA("Набір списано разом з усіма компонентами: "+(w.components||[]).map(c=>name(c.productId)+" × "+qty(c.qty)).join(", "))+">набір</span>":""}${demoChip(w)}<span class="sub">${esc(wname(w))}</span>`},
     {key:"reason",label:"Причина",v:w=>w.reason||"",h:w=>w.reason?`<span class="chip">${esc(w.reason)}</span>`:""},
     {key:"qty",label:"Кількість",f:"qty",total:true,v:w=>num(w.qty)},
     {key:"unit",label:"Собівартість 1 шт.",f:"money",off:true,v:w=>w._unit||0},
@@ -1100,8 +1104,9 @@ function openForm(kind,id){
     purchase:{date:today(),batch:nextNumber("purchases","batch","ZAK-"),supplier:"",shipping:"",note:"",lines:[blankLine.purchase()]},
     order:{date:today(),number:nextNumber("orders","number","ORD-"),status:"ordered",channel:"",note:"",commission:"",shipCost:"",lines:[blankLine.order()]},
     expense:{date:today(),category:"",amount:"",note:""},
-    writeoff:{date:today(),productId:"",qty:"1",reason:"Брак",note:""}
+    writeoff:{date:today(),ref:"",qty:"1",reason:"Брак",note:""}
   }[kind];
+  if(kind==="writeoff"&&ex){data.ref=ex.kitId?"k:"+ex.kitId:ex.productId||"";delete data.productId;delete data.kitId;delete data.components}
   for(const k of Object.keys(data))if(k.startsWith("_"))delete data[k];
   if(kind==="order")for(const l of data.lines)l._ret=num(l.returned)>0||num(l.refund)>0;
   ui.colMenu=null;
@@ -1264,16 +1269,25 @@ function lineInfo(i){
 }
 // скільки можна списати: залишок без цього ж списання, якщо його редагують
 function wrAvail(d){
-  const p=C.P[d.productId];if(!p)return 0;
-  const was=F.id?S.writeoffs.find(x=>x.id===F.id):null;
-  return p.stock+(was&&was.productId===d.productId?num(was.qty):0);
+  const was=F.id?S.writeoffs.find(x=>x.id===F.id):null,ref=d.ref||"";
+  if(ref.startsWith("k:")){
+    const k=S.kits.find(x=>x.id===ref.slice(2));if(!k)return 0;
+    // залишок компонентів без цього ж списання, якщо його редагують
+    const back={};if(was)for(const c of was.kitId?(was.components||[]):[{productId:was.productId,qty:1}])back[c.productId]=(back[c.productId]||0)+num(c.qty)*num(was.qty);
+    const cs=(k.components||[]).filter(c=>num(c.qty)>0);if(!cs.length)return 0;
+    return Math.max(0,Math.min(...cs.map(c=>Math.floor(((C.P[c.productId]?.stock||0)+(back[c.productId]||0))/num(c.qty)))));
+  }
+  const p=C.P[ref];if(!p)return 0;
+  return p.stock+(was&&!was.kitId&&was.productId===ref?num(was.qty):0);
 }
 function calcHtml(){
   const d=F.data;
   if(F.kind==="writeoff"){
-    if(!d.productId)return `<div><span>Оберіть товар, щоб побачити залишок і суму списання</span></div>`;
-    const av=wrAvail(d),unit=C.avgAt(d.productId,d.date||today()),q=num(d.qty);
-    return `<div><span>На складі</span><b class="${q>av?"bad":""}">${qty(av)} шт.</b></div><div><span>Собівартість 1 шт.</span><b>${money(unit)}</b></div><div><span>Сума списання</span><b>${money(q*unit)}</b></div>`;
+    if(!d.ref)return `<div><span>Оберіть, що списати, щоб побачити залишок і суму</span></div>`;
+    const kit=d.ref.startsWith("k:")?S.kits.find(x=>x.id===d.ref.slice(2)):null;
+    const comps=kit?(kit.components||[]):[{productId:d.ref,qty:1}];
+    const av=wrAvail(d),unit=comps.reduce((s,c)=>s+num(c.qty)*C.avgAt(c.productId,d.date||today()),0),q=num(d.qty);
+    return `<div><span>${kit?"Можна зібрати":"На складі"}</span><b class="${q>av?"bad":""}">${qty(av)} шт.</b></div><div><span>Собівартість 1 шт.</span><b>${money(unit)}</b></div><div><span>Сума списання</span><b>${money(q*unit)}</b></div>`;
   }
   if(F.kind==="purchase"){
     const goods=d.lines.reduce((s,l)=>s+num(l.qty)*num(l.price),0),tq=d.lines.reduce((s,l)=>s+num(l.qty),0),extra=d.lines.reduce((s,l)=>s+num(l.extra),0);
@@ -1315,7 +1329,7 @@ function sheetBody(){
     ${fld("category","Категорія *",{list:"dl_ecat",wide:true,tip:"Оберіть зі списку або впишіть свою. За категоріями видно, на що йдуть гроші"})}${fld("note","Коментар",{wide:true,ph:"Наприклад: таргет Instagram"})}</div>
     ${dlist("dl_ecat",EXP_CATS.concat(S.expenses.map(e=>e.category)))}
     <p class="hint">Пакування для боксів краще вносити як закупівлю матеріалу: тоді видно залишок, а вартість потрапляє в собівартість бокса. Сюди — те, що не рахуєте поштучно. Доставку від постачальника вносьте в закупівлю, доставку до покупця — у продаж.</p>`;
-  if(k==="writeoff")return `<div class="fg"><label class="f wide"><span class="lb">Товар або матеріал *</span><select id="f_productId" data-k="productId"><option value="">Оберіть товар або матеріал</option>${productGroups(d.productId)}</select></label>
+  if(k==="writeoff")return `<div class="fg"><label class="f wide"><span class="lb">Товар, набір або матеріал *</span><select id="f_ref" data-k="ref"><option value="">Оберіть, що списати</option>${productGroups(d.ref)}${S.kits.length?`<optgroup label="Набори (списуються всі компоненти)">${[...S.kits].sort((a,b)=>(a.sku||"").localeCompare(b.sku||"","uk",{numeric:true})).map(k=>opt("k:"+k.id,d.ref,k)).join("")}</optgroup>`:""}</select></label>
     ${fld("qty","Кількість, шт. *",{num:true})}${fld("date","Дата *",{type:"date"})}
     ${fld("reason","Причина",{list:"dl_wr",tip:"Оберіть зі списку або впишіть свою"})}${fld("note","Коментар",{ph:"Наприклад: тріщина на кришці"})}</div>
     ${dlist("dl_wr",WR_REASONS.concat(S.writeoffs.map(w=>w.reason)))}
@@ -1449,7 +1463,7 @@ sheetRoot.addEventListener("keydown",e=>{
   else if(e.key==="Tab")cbClose();
 });
 function usedProduct(pid){
-  return S.writeoffs.some(w=>w.productId===pid)||S.purchases.some(b=>(b.lines||[]).some(l=>l.productId===pid))||S.orders.some(o=>(o.lines||[]).some(l=>l.refId===pid||(l.components||[]).some(c=>c.productId===pid)))||S.kits.some(k=>(k.components||[]).some(c=>c.productId===pid));
+  return S.writeoffs.some(w=>w.productId===pid||(w.components||[]).some(c=>c.productId===pid))||S.purchases.some(b=>(b.lines||[]).some(l=>l.productId===pid))||S.orders.some(o=>(o.lines||[]).some(l=>l.refId===pid||(l.components||[]).some(c=>c.productId===pid)))||S.kits.some(k=>(k.components||[]).some(c=>c.productId===pid));
 }
 async function save(){
   if(!db){F.err="Сховище недоступне, дані не збережуться.";return drawSheet()}
@@ -1485,8 +1499,13 @@ async function save(){
   if(k==="expense"&&(!d.date||!d.amount||!d.category))err="Вкажіть дату, категорію і суму.";
   if(!err&&k==="writeoff"){
     d.qty=num(d.qty);d.reason=(d.reason||"").trim();d.note=(d.note||"").trim();
-    if(!d.productId)err="Оберіть, що списати.";else if(!d.date)err="Вкажіть дату.";else if(d.qty<=0)err="Кількість має бути більшою за нуль.";
-    else if(d.qty>wrAvail(d))err=`На складі лише ${qty(wrAvail(d))} шт. Більше списати не можна.`;
+    if(!d.ref)err="Оберіть, що списати.";else if(!d.date)err="Вкажіть дату.";else if(d.qty<=0)err="Кількість має бути більшою за нуль.";
+    else if(d.qty>wrAvail(d))err=d.ref.startsWith("k:")?`З залишків можна зібрати лише ${qty(wrAvail(d))} шт. цього набору. Більше списати не можна.`:`На складі лише ${qty(wrAvail(d))} шт. Більше списати не можна.`;
+    if(!err){
+      if(d.ref.startsWith("k:")){const k=S.kits.find(x=>x.id===d.ref.slice(2));d.kitId=k.id;d.components=(k.components||[]).map(c=>({productId:c.productId,qty:num(c.qty)}))}
+      else d.productId=d.ref;
+      delete d.ref;
+    }
   }
   if(err){F.err=err;return drawSheet()}
   for(const x of Object.keys(d))if(x.startsWith("_")||x==="id")delete d[x];
@@ -1512,7 +1531,7 @@ function exportXlsx(){
   add("Закупівлі",S.purchases.flatMap(b=>(b.lines||[]).map(l=>({"Дата":b.date,"Партія":b.batch,"Постачальник":b.supplier,"SKU":name(l.productId),"Кількість":l.qty,"Ціна":l.price,"Дод. витрати":l.extra,"Доставка партії":b.shipping,"Примітка":b.note}))));
   add("Продажі",S.orders.flatMap(o=>(o.lines||[]).map((l,i)=>({"Дата":o.date,"Замовлення":o.number,"Статус":i?"":OST.find(x=>x[0]===ostOf(o))[1],"Канал":o.channel,"Тип":l.kind==="kit"?"набір":"товар","SKU":l.kind==="kit"?kitName(l.refId):name(l.refId),"Кількість":l.qty,"Ціна":l.price,"Знижка":l.discount,"Повернуто, шт":l.returned,"Повернуто, грн":l.refund,"Комісія (замовл.)":i?"":o.commission,"Доставка (замовл.)":i?"":o.shipCost,"Прибуток (замовл.)":i?"":r2(o._profit),"Примітка":o.note}))));
   add("Набори",S.kits.flatMap(k=>(k.components||[]).map(c=>({"SKU набору":k.sku,"Назва":k.name,"Ціна":k.price,"Компонент":name(c.productId),"Кількість":c.qty}))));
-  add("Списання",S.writeoffs.map(w=>({"Дата":w.date,"SKU":name(w.productId),"Причина":w.reason,"Кількість":w.qty,"Собівартість 1 шт":r2(w._unit),"Сума":r2(w._cost),"Коментар":w.note})));
+  add("Списання",S.writeoffs.map(w=>({"Дата":w.date,"SKU":w.kitId?kitName(w.kitId)+" (набір)":name(w.productId),"Причина":w.reason,"Кількість":w.qty,"Собівартість 1 шт":r2(w._unit),"Сума":r2(w._cost),"Коментар":w.note})));
   add("Витрати",S.expenses.map(e=>({"Дата":e.date,"Категорія":e.category,"Сума":e.amount,"Коментар":e.note})));
   const buf=XLSX.write(wb,{bookType:"xlsx",type:"array"});
   saveFile(`oblik-${today()}.xlsx`,buf,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
